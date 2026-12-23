@@ -1,0 +1,16 @@
+{
+  "name": "FlowSheet — Mobile Productivity",
+  "short_name": "FlowSheet",
+  "description": "Mobile-first task manager, Kanban board, quick notes, and habit tracker backed by Google Sheets.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "./assets/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
