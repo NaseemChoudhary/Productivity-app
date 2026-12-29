@@ -1,8 +1,11 @@
 import { renderGithubHeatmap, scrollHeatmapsToLatest } from '../components/heatmap.js';
+import { NAMAAZ_LIST, NAMAAZ_PRAYED_STATUSES, normalizeNamaazStatus } from '../config.js';
 import {
+  getNamaazRecord,
   getState,
   setUiState,
   toggleHabitToday,
+  toggleNamaazPrayer,
   toggleTaskDone
 } from '../store.js';
 import {
@@ -16,7 +19,6 @@ import {
   todayISO
 } from '../utils.js';
 import { openNoteModal } from './notes.js';
-import { openSettingsModal } from './settings.js';
 import { openTaskModal } from './tasks.js';
 
 function getCompletedTaskDate(task) {
@@ -31,6 +33,7 @@ function getCompletedTaskDate(task) {
 function buildCombinedHeatmapData(state) {
   const habitCounts = {};
   const taskCounts = {};
+  const namaazCounts = {};
 
   state.data.habits.forEach((h) => {
     (h.completedDates || []).forEach((d) => {
@@ -45,21 +48,39 @@ function buildCombinedHeatmapData(state) {
     }
   });
 
+  (state.data.namaaz || []).forEach((r) => {
+    const d = r.date || r.id;
+    if (!d || r.excused) return;
+    const count = NAMAAZ_LIST.reduce(
+      (sum, p) => sum + (NAMAAZ_PRAYED_STATUSES.has(normalizeNamaazStatus(r[p.id])) ? 1 : 0),
+      0
+    );
+    if (count > 0) {
+      namaazCounts[d] = count;
+    }
+  });
+
   const combined = {};
   const scope = state.heatmapScope || 'all';
-  const allDates = new Set([...Object.keys(habitCounts), ...Object.keys(taskCounts)]);
+  const allDates = new Set([
+    ...Object.keys(habitCounts),
+    ...Object.keys(taskCounts),
+    ...Object.keys(namaazCounts)
+  ]);
 
   allDates.forEach((d) => {
     if (scope === 'habits') {
       combined[d] = habitCounts[d] || 0;
     } else if (scope === 'tasks') {
       combined[d] = taskCounts[d] || 0;
+    } else if (scope === 'namaaz') {
+      combined[d] = namaazCounts[d] || 0;
     } else {
-      combined[d] = (habitCounts[d] || 0) + (taskCounts[d] || 0);
+      combined[d] = (habitCounts[d] || 0) + (taskCounts[d] || 0) + (namaazCounts[d] || 0);
     }
   });
 
-  return { combined, habitCounts, taskCounts };
+  return { combined, habitCounts, taskCounts, namaazCounts };
 }
 
 export function initHomeView(container) {
@@ -68,7 +89,10 @@ export function initHomeView(container) {
     <section id="home-stats" class="stats-strip stats-strip--4"></section>
     <section id="home-heatmap" class="panel-card"></section>
     <div class="dashboard-grid">
-      <section id="home-today-habits" class="panel-card"></section>
+      <div class="form-stack">
+        <section id="home-today-namaaz" class="panel-card"></section>
+        <section id="home-today-habits" class="panel-card"></section>
+      </div>
       <div class="form-stack">
         <section id="home-focus-tasks" class="panel-card"></section>
         <section id="home-pinned-notes" class="panel-card"></section>
@@ -103,8 +127,13 @@ export function initHomeView(container) {
     const action = actionEl.dataset.action;
     const id = actionEl.dataset.id;
 
-    if (action === 'edit-profile') {
-      openSettingsModal();
+    if (action === 'toggle-namaaz-today') {
+      const prayerId = actionEl.dataset.prayer;
+      const prayer = NAMAAZ_LIST.find((p) => p.id === prayerId);
+      const done = toggleNamaazPrayer(todayISO(), prayerId);
+      if (prayer) {
+        showToast(done ? `${prayer.label} marked prayed` : `${prayer.label} unmarked`);
+      }
     } else if (action === 'toggle-habit-today') {
       const marked = toggleHabitToday(id);
       showToast(marked ? 'Habit marked done for today!' : 'Unmarked for today');
@@ -150,7 +179,6 @@ export function renderHomeView(container, state) {
           <div class="profile-info__name">${escapeHtml(profileName || 'Workspace')}</div>
           <div class="profile-info__bio">${escapeHtml(profileBio || 'Daily tasks, deep focus, and steady streaks')}</div>
         </div>
-        <button type="button" class="btn btn--secondary btn--sm" data-action="edit-profile">Profile</button>
       </div>
       <div class="profile-badges">
         <span class="profile-badge profile-badge--green">${totalContributions} contributions</span>
@@ -180,18 +208,21 @@ export function renderHomeView(container, state) {
     </div>
   `;
 
-  const { combined, habitCounts, taskCounts } = buildCombinedHeatmapData(state);
+  const { combined, habitCounts, taskCounts, namaazCounts } = buildCombinedHeatmapData(state);
   const selectedDate = state.selectedHeatmapDate || today;
   const hCount = habitCounts[selectedDate] || 0;
   const tCount = taskCounts[selectedDate] || 0;
-  const inspectText = `${formatDateFull(selectedDate)} · ${hCount} habit${hCount === 1 ? '' : 's'}, ${tCount} task${tCount === 1 ? '' : 's'} done`;
+  const nCount = namaazCounts[selectedDate] || 0;
+  const inspectText = `${formatDateFull(selectedDate)} · ${nCount}/5 namaaz, ${hCount} habit${hCount === 1 ? '' : 's'}, ${tCount} task${tCount === 1 ? '' : 's'} done`;
   const scope = state.heatmapScope || 'all';
   const maxVal =
     scope === 'habits'
       ? Math.max(1, habits.length)
       : scope === 'tasks'
         ? 3
-        : Math.max(3, habits.length + 1);
+        : scope === 'namaaz'
+          ? NAMAAZ_LIST.length
+          : Math.max(5, habits.length + 3);
 
   container.querySelector('#home-heatmap').innerHTML = `
     <div class="panel-card__header">
@@ -203,6 +234,7 @@ export function renderHomeView(container, state) {
         <button type="button" class="chip ${scope === 'all' ? 'is-active' : ''}" data-scope="all">All</button>
         <button type="button" class="chip ${scope === 'habits' ? 'is-active' : ''}" data-scope="habits">Habits</button>
         <button type="button" class="chip ${scope === 'tasks' ? 'is-active' : ''}" data-scope="tasks">Tasks</button>
+        <button type="button" class="chip ${scope === 'namaaz' ? 'is-active' : ''}" data-scope="namaaz">Namaaz</button>
       </div>
     </div>
     ${renderGithubHeatmap({
@@ -214,6 +246,39 @@ export function renderHomeView(container, state) {
       showInspect: true,
       idPrefix: 'home-activity'
     })}
+  `;
+
+  // Today's Namaaz Quick Check-in Widget
+  const todayNamaaz = getNamaazRecord(today);
+  const namaazDoneCount = todayNamaaz.excused
+    ? 0
+    : NAMAAZ_LIST.reduce(
+        (sum, p) => sum + (NAMAAZ_PRAYED_STATUSES.has(normalizeNamaazStatus(todayNamaaz[p.id])) ? 1 : 0),
+        0
+      );
+  container.querySelector('#home-today-namaaz').innerHTML = `
+    <div class="panel-card__header">
+      <div>
+        <h2 class="panel-card__title">Today's Namaaz</h2>
+        <div class="panel-card__meta">${todayNamaaz.excused ? 'Excused day (streak protected)' : `${namaazDoneCount}/${NAMAAZ_LIST.length} prayers logged today`}</div>
+      </div>
+      <button type="button" class="btn btn--secondary btn--sm" data-jump="namaaz">Tracker →</button>
+    </div>
+    ${todayNamaaz.excused
+      ? `<div class="excused-banner" style="padding:10px 12px;font-size:0.84rem;">Excused day active — tap Tracker to update.</div>`
+      : `<div class="namaaz-quick-grid">
+          ${NAMAAZ_LIST.map((p) => {
+            const st = normalizeNamaazStatus(todayNamaaz[p.id]);
+            const done = NAMAAZ_PRAYED_STATUSES.has(st);
+            const cls = done ? (st === 'late' ? 'is-late' : 'is-done') : st === 'missed' ? 'is-missed' : '';
+            return `
+              <button type="button" class="namaaz-quick-pill ${cls}"
+                data-action="toggle-namaaz-today" data-prayer="${p.id}" aria-pressed="${done}">
+                <span>${escapeHtml(p.label)}</span>
+              </button>
+            `;
+          }).join('')}
+        </div>`}
   `;
 
   // Today's Habits Widget (strict today-only check-in)

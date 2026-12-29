@@ -1,15 +1,16 @@
 import { initModalEvents } from './modal.js';
+import { syncPrayerReminders } from './prayer-reminders.js';
 import {
+  getActiveSyncProvider,
   getState,
   setUiState,
   subscribe,
-  syncWithGoogleSheet,
-  updateSettings
+  syncWithGoogleSheet
 } from './store.js';
 import { showToast } from './utils.js';
 import { initHabitsView, openHabitModal, renderHabitsView } from './views/habits.js';
 import { initHomeView, renderHomeView } from './views/home.js';
-import { initKanbanView, renderKanbanView } from './views/kanban.js';
+import { initNamaazView, renderNamaazView } from './views/namaaz.js';
 import { initNotesView, openNoteModal, renderNotesView } from './views/notes.js';
 import { openSettingsModal } from './views/settings.js';
 import { initTasksView, openTaskModal, renderTasksView } from './views/tasks.js';
@@ -17,13 +18,15 @@ import { initTasksView, openTaskModal, renderTasksView } from './views/tasks.js'
 const VIEW_META = {
   home: { title: 'Dashboard', fabLabel: 'Task' },
   tasks: { title: 'Tasks', fabLabel: 'Task' },
-  kanban: { title: 'Board', fabLabel: 'Card' },
   notes: { title: 'Quick Notes', fabLabel: 'Note' },
-  habits: { title: 'Habits', fabLabel: 'Habit' }
+  habits: { title: 'Habits', fabLabel: 'Habit' },
+  namaaz: { title: 'Namaaz Tracker', fabLabel: '', hideFab: true }
 };
 
 const SYNC_LABELS = {
   local: 'Local',
+  ready: 'Connected',
+  pending: 'Unsynced',
   syncing: 'Syncing...',
   synced: 'Synced',
   error: 'Sync Error'
@@ -32,13 +35,22 @@ const SYNC_LABELS = {
 const viewContainers = {
   home: document.getElementById('view-home'),
   tasks: document.getElementById('view-tasks'),
-  kanban: document.getElementById('view-kanban'),
   notes: document.getElementById('view-notes'),
-  habits: document.getElementById('view-habits')
+  habits: document.getElementById('view-habits'),
+  namaaz: document.getElementById('view-namaaz')
 };
 
+const systemDarkQuery = window.matchMedia
+  ? window.matchMedia('(prefers-color-scheme: dark)')
+  : null;
+
+function resolveTheme(theme) {
+  if (theme === 'dark' || theme === 'light') return theme;
+  return systemDarkQuery?.matches ? 'dark' : 'light';
+}
+
 function applyTheme(theme) {
-  document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+  document.documentElement.setAttribute('data-theme', resolveTheme(theme));
 }
 
 function renderShell(state) {
@@ -46,6 +58,8 @@ function renderShell(state) {
 
   const meta = VIEW_META[state.activeView] || VIEW_META.tasks;
   document.getElementById('header-view-title').textContent = meta.title;
+  const fabEl = document.getElementById('fab-add');
+  fabEl.style.display = meta.hideFab ? 'none' : '';
   document.getElementById('fab-label').textContent = meta.fabLabel;
 
   document.querySelectorAll('[data-nav]').forEach((btn) => {
@@ -67,21 +81,19 @@ function renderActiveView(state) {
     renderHomeView(viewContainers.home, state);
   } else if (state.activeView === 'tasks') {
     renderTasksView(viewContainers.tasks, state);
-  } else if (state.activeView === 'kanban') {
-    renderKanbanView(viewContainers.kanban, state);
   } else if (state.activeView === 'notes') {
     renderNotesView(viewContainers.notes, state);
   } else if (state.activeView === 'habits') {
     renderHabitsView(viewContainers.habits, state);
+  } else if (state.activeView === 'namaaz') {
+    renderNamaazView(viewContainers.namaaz, state);
   }
 }
 
 function handleFabAction() {
-  const { activeView, kanbanColumn } = getState();
+  const { activeView } = getState();
   if (activeView === 'home' || activeView === 'tasks') {
     openTaskModal(null, 'todo');
-  } else if (activeView === 'kanban') {
-    openTaskModal(null, kanbanColumn || 'todo');
   } else if (activeView === 'notes') {
     openNoteModal();
   } else if (activeView === 'habits') {
@@ -90,8 +102,8 @@ function handleFabAction() {
 }
 
 async function handleManualSync() {
-  const { settings } = getState();
-  if (!settings.sheetsUrl) {
+  const provider = getActiveSyncProvider();
+  if (provider === 'none') {
     openSettingsModal();
     return;
   }
@@ -112,9 +124,9 @@ function bootstrap() {
   initModalEvents();
   initHomeView(viewContainers.home);
   initTasksView(viewContainers.tasks);
-  initKanbanView(viewContainers.kanban);
   initNotesView(viewContainers.notes);
   initHabitsView(viewContainers.habits);
+  initNamaazView(viewContainers.namaaz);
 
   document.querySelectorAll('[data-nav]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -124,13 +136,13 @@ function bootstrap() {
 
   document.getElementById('fab-add').addEventListener('click', handleFabAction);
   document.getElementById('settings-btn').addEventListener('click', openSettingsModal);
-  document.getElementById('sync-status-pill').addEventListener('click', openSettingsModal);
-  document.getElementById('sync-now-btn').addEventListener('click', handleManualSync);
+  document.getElementById('sync-status-pill').addEventListener('click', handleManualSync);
 
-  document.getElementById('theme-toggle-btn').addEventListener('click', () => {
-    const current = getState().settings.theme;
-    const next = current === 'dark' ? 'light' : 'dark';
-    updateSettings({ theme: next });
+  systemDarkQuery?.addEventListener('change', () => {
+    const currentTheme = getState().settings.theme;
+    if (!currentTheme || currentTheme === 'system') {
+      applyTheme('system');
+    }
   });
 
   subscribe((state) => {
@@ -142,9 +154,24 @@ function bootstrap() {
   renderShell(initialState);
   renderActiveView(initialState);
 
-  if (initialState.settings.sheetsUrl) {
+  const initialProvider = getActiveSyncProvider();
+  if (initialProvider === 'apps-script' && initialState.settings.sheetsUrl) {
     syncWithGoogleSheet().catch(() => {
       // Offline / transient network errors stay visible in sync pill
+    });
+  }
+
+  // Schedule offline prayer reminders (in-tab on Web, native bridge in APK)
+  syncPrayerReminders(initialState.settings.prayerSettings);
+
+  // Register offline Service Worker for hosted Web/PWA (skip synthetic Android asset host)
+  if (
+    'serviceWorker' in navigator &&
+    location.protocol.startsWith('http') &&
+    location.hostname !== 'appassets.androidplatform.net'
+  ) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {
+      // Non-fatal if browser blocks SW
     });
   }
 }

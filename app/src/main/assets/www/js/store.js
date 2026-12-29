@@ -1,4 +1,24 @@
-import { DEFAULT_SETTINGS, STORAGE_KEYS } from './config.js';
+import {
+  DEFAULT_PRAYER_SETTINGS,
+  DEFAULT_QAZA_COUNTS,
+  DEFAULT_SETTINGS,
+  GOOGLE_OAUTH_CLIENT_ID,
+  NAMAAZ_LIST,
+  normalizeNamaazStatus,
+  STORAGE_KEYS
+} from './config.js';
+import {
+  ensureAccessToken,
+  fetchUserEmail,
+  findOrCreateFlowSheet,
+  hasValidToken,
+  isNativeAndroidAuth,
+  mergeDataWithRemote,
+  readAllFromGoogleSheet,
+  requestAccessToken,
+  revokeAccessToken,
+  writeAllToGoogleSheet
+} from './google-sheets-oauth.js';
 import {
   deleteSheetRecord,
   fetchAllFromSheet,
@@ -98,7 +118,25 @@ function createStarterData() {
         createdAt: now,
         updatedAt: now
       }
-    ]
+    ],
+    namaaz: []
+  };
+}
+
+function normalizeNamaazRecord(record) {
+  if (!record || typeof record !== 'object') return record;
+  const dateStr = record.date || record.id || '';
+  return {
+    ...record,
+    id: dateStr,
+    date: dateStr,
+    fajr: normalizeNamaazStatus(record.fajr),
+    dhuhr: normalizeNamaazStatus(record.dhuhr),
+    asr: normalizeNamaazStatus(record.asr),
+    maghrib: normalizeNamaazStatus(record.maghrib),
+    isha: normalizeNamaazStatus(record.isha),
+    excused: Boolean(record.excused),
+    notes: String(record.notes || '').trim()
   };
 }
 
@@ -113,19 +151,52 @@ function loadInitialData() {
   return {
     tasks: Array.isArray(saved.tasks) ? saved.tasks : [],
     notes: Array.isArray(saved.notes) ? saved.notes : [],
-    habits: Array.isArray(saved.habits) ? saved.habits : []
+    habits: Array.isArray(saved.habits) ? saved.habits : [],
+    namaaz: Array.isArray(saved.namaaz) ? saved.namaaz.map(normalizeNamaazRecord) : []
   };
 }
 
+const savedSettingsRaw = loadJson(STORAGE_KEYS.SETTINGS, {});
 const initialSettings = {
   ...DEFAULT_SETTINGS,
-  ...loadJson(STORAGE_KEYS.SETTINGS, {})
+  ...savedSettingsRaw,
+  prayerSettings: {
+    ...DEFAULT_PRAYER_SETTINGS,
+    ...(savedSettingsRaw.prayerSettings || {}),
+    adjustments: {
+      ...DEFAULT_PRAYER_SETTINGS.adjustments,
+      ...(savedSettingsRaw.prayerSettings?.adjustments || {})
+    },
+    reminders: {
+      ...DEFAULT_PRAYER_SETTINGS.reminders,
+      ...(savedSettingsRaw.prayerSettings?.reminders || {})
+    }
+  },
+  qazaBacklog: {
+    ...DEFAULT_QAZA_COUNTS,
+    ...(savedSettingsRaw.qazaBacklog || {})
+  },
+  qazaMadeUp: {
+    ...DEFAULT_QAZA_COUNTS,
+    ...(savedSettingsRaw.qazaMadeUp || {})
+  }
 };
+
+const initialPendingOps = loadJson(STORAGE_KEYS.PENDING_OPS, []);
+
+function computeInitialSyncStatus(settings, pendingOps) {
+  if (pendingOps.length && (settings.googleSheetId || settings.sheetsUrl)) {
+    return 'pending';
+  }
+  if (settings.googleSheetId) return 'ready';
+  if (settings.sheetsUrl) return 'synced';
+  return 'local';
+}
 
 const state = {
   data: loadInitialData(),
   settings: initialSettings,
-  pendingOps: loadJson(STORAGE_KEYS.PENDING_OPS, []),
+  pendingOps: initialPendingOps,
   activeView: 'home',
   kanbanColumn: 'todo',
   taskFilter: 'all',
@@ -133,10 +204,26 @@ const state = {
   noteSearch: '',
   heatmapScope: 'all',
   selectedHeatmapDate: todayISO(),
-  syncStatus: initialSettings.sheetsUrl ? 'synced' : 'local',
+  selectedNamaazDate: todayISO(),
+  namaazTab: 'today',
+  namaazCalendarMonth: todayISO().slice(0, 7),
+  syncStatus: computeInitialSyncStatus(initialSettings, initialPendingOps),
   lastSyncError: '',
   lastSyncedAt: ''
 };
+
+let oauthAutoSyncTimer = null;
+let oauthSyncInFlight = null;
+
+export function getEffectiveGoogleClientId() {
+  return String(state.settings.googleClientId || GOOGLE_OAUTH_CLIENT_ID || '').trim();
+}
+
+export function getActiveSyncProvider() {
+  if (state.settings.googleSheetId) return 'oauth';
+  if (state.settings.sheetsUrl) return 'apps-script';
+  return 'none';
+}
 
 function notify() {
   listeners.forEach((fn) => fn(state));
@@ -198,12 +285,30 @@ async function flushPendingOps() {
 }
 
 function scheduleRemoteSync(op) {
-  if (!state.settings.sheetsUrl) {
+  const provider = getActiveSyncProvider();
+  if (provider === 'none') {
     state.syncStatus = 'local';
     notify();
     return;
   }
+
   enqueueOp(op);
+
+  if (provider === 'oauth') {
+    if (hasValidToken()) {
+      clearTimeout(oauthAutoSyncTimer);
+      oauthAutoSyncTimer = setTimeout(() => {
+        syncWithGoogleOAuth({ interactive: false }).catch(() => {
+          // Error status already captured in state for the UI indicator
+        });
+      }, 650);
+    } else {
+      state.syncStatus = 'pending';
+      notify();
+    }
+    return;
+  }
+
   flushPendingOps().catch(() => {
     // Error status already captured in state for the UI indicator
   });
@@ -226,11 +331,12 @@ export function setUiState(patch) {
 export function updateSettings(patch) {
   state.settings = { ...state.settings, ...patch };
   saveJson(STORAGE_KEYS.SETTINGS, state.settings);
-  if (!state.settings.sheetsUrl) {
+  const provider = getActiveSyncProvider();
+  if (provider === 'none') {
     state.syncStatus = 'local';
     state.lastSyncError = '';
   } else if (state.syncStatus === 'local') {
-    state.syncStatus = 'synced';
+    state.syncStatus = state.pendingOps.length ? 'pending' : provider === 'oauth' ? 'ready' : 'synced';
   }
   notify();
 }
@@ -383,11 +489,300 @@ export function deleteHabit(habitId) {
   scheduleRemoteSync({ type: 'delete', sheet: 'Habits', id: habitId });
 }
 
+/* Namaaz Tracker CRUD */
+export function getNamaazRecord(dateStr) {
+  const target = dateStr || todayISO();
+  const found = state.data.namaaz.find((r) => r.date === target || r.id === target);
+  if (found) return normalizeNamaazRecord(found);
+  return {
+    id: target,
+    date: target,
+    fajr: '',
+    dhuhr: '',
+    asr: '',
+    maghrib: '',
+    isha: '',
+    excused: false,
+    notes: ''
+  };
+}
+
+function saveNamaazRecord(input) {
+  const now = new Date().toISOString();
+  const dateStr = input.date || input.id || todayISO();
+  const existingIdx = state.data.namaaz.findIndex(
+    (r) => r.date === dateStr || r.id === dateStr
+  );
+  const base = existingIdx >= 0 ? normalizeNamaazRecord(state.data.namaaz[existingIdx]) : { createdAt: now };
+  const record = {
+    id: dateStr,
+    date: dateStr,
+    fajr: normalizeNamaazStatus(input.fajr !== undefined ? input.fajr : base.fajr),
+    dhuhr: normalizeNamaazStatus(input.dhuhr !== undefined ? input.dhuhr : base.dhuhr),
+    asr: normalizeNamaazStatus(input.asr !== undefined ? input.asr : base.asr),
+    maghrib: normalizeNamaazStatus(input.maghrib !== undefined ? input.maghrib : base.maghrib),
+    isha: normalizeNamaazStatus(input.isha !== undefined ? input.isha : base.isha),
+    excused: Boolean(input.excused !== undefined ? input.excused : base.excused),
+    notes: String(input.notes ?? base.notes ?? '').trim(),
+    createdAt: base.createdAt || now,
+    updatedAt: now
+  };
+
+  if (existingIdx >= 0) {
+    state.data.namaaz[existingIdx] = record;
+  } else {
+    state.data.namaaz.unshift(record);
+  }
+
+  persistData();
+  notify();
+  scheduleRemoteSync({ type: 'upsert', sheet: 'Namaaz', record });
+  return record;
+}
+
+export function setNamaazPrayerStatus(dateStr, prayerId, status) {
+  const valid = NAMAAZ_LIST.some((p) => p.id === prayerId);
+  if (!valid) return '';
+  const target = dateStr || todayISO();
+  if (target > todayISO()) return '';
+
+  const normalized = normalizeNamaazStatus(status);
+  const current = getNamaazRecord(target);
+  const nextStatus = current[prayerId] === normalized ? '' : normalized;
+  saveNamaazRecord({ ...current, date: target, excused: false, [prayerId]: nextStatus });
+  return nextStatus;
+}
+
+export function toggleNamaazPrayer(dateStr, prayerId) {
+  const valid = NAMAAZ_LIST.some((p) => p.id === prayerId);
+  if (!valid) return false;
+  const target = dateStr || todayISO();
+  if (target > todayISO()) return false;
+
+  const current = getNamaazRecord(target);
+  const isAlreadyPrayed = Boolean(current[prayerId] && current[prayerId] !== 'missed');
+  const nextStatus = isAlreadyPrayed ? '' : 'on-time';
+  saveNamaazRecord({ ...current, date: target, excused: false, [prayerId]: nextStatus });
+  return Boolean(nextStatus);
+}
+
+export function setAllNamaazForDate(dateStr, status = 'on-time') {
+  const target = dateStr || todayISO();
+  if (target > todayISO()) return;
+
+  const normalized =
+    status === true ? 'on-time' : status === false ? '' : normalizeNamaazStatus(status);
+  const current = getNamaazRecord(target);
+  const patch = { ...current, date: target, excused: false };
+  NAMAAZ_LIST.forEach((p) => {
+    patch[p.id] = normalized;
+  });
+  saveNamaazRecord(patch);
+}
+
+export function toggleNamaazExcusedDay(dateStr) {
+  const target = dateStr || todayISO();
+  if (target > todayISO()) return false;
+  const current = getNamaazRecord(target);
+  const nextExcused = !current.excused;
+  saveNamaazRecord({ ...current, date: target, excused: nextExcused });
+  return nextExcused;
+}
+
+export function updatePrayerSettings(patch) {
+  const prev = state.settings.prayerSettings || DEFAULT_PRAYER_SETTINGS;
+  const next = {
+    ...prev,
+    ...patch,
+    adjustments: {
+      ...DEFAULT_PRAYER_SETTINGS.adjustments,
+      ...(prev.adjustments || {}),
+      ...(patch.adjustments || {})
+    },
+    reminders: {
+      ...DEFAULT_PRAYER_SETTINGS.reminders,
+      ...(prev.reminders || {}),
+      ...(patch.reminders || {})
+    }
+  };
+  updateSettings({ prayerSettings: next });
+  return next;
+}
+
+export function updateQazaBacklog(backlogPatch) {
+  const next = { ...DEFAULT_QAZA_COUNTS, ...(state.settings.qazaBacklog || {}) };
+  NAMAAZ_LIST.forEach((p) => {
+    if (backlogPatch[p.id] !== undefined) {
+      next[p.id] = Math.max(0, Math.floor(Number(backlogPatch[p.id]) || 0));
+    }
+  });
+  updateSettings({ qazaBacklog: next });
+  return next;
+}
+
+export function adjustQazaMadeUp(prayerId, delta = 1) {
+  if (!NAMAAZ_LIST.some((p) => p.id === prayerId)) return 0;
+  const current = { ...DEFAULT_QAZA_COUNTS, ...(state.settings.qazaMadeUp || {}) };
+  const nextVal = Math.max(0, Math.floor(Number(current[prayerId] || 0) + delta));
+  current[prayerId] = nextVal;
+  updateSettings({ qazaMadeUp: current });
+  return nextVal;
+}
+
+export function getQazaSummary() {
+  const backlog = { ...DEFAULT_QAZA_COUNTS, ...(state.settings.qazaBacklog || {}) };
+  const madeUp = { ...DEFAULT_QAZA_COUNTS, ...(state.settings.qazaMadeUp || {}) };
+  const missedLogged = { ...DEFAULT_QAZA_COUNTS };
+  const pending = { ...DEFAULT_QAZA_COUNTS };
+  let totalPending = 0;
+
+  (state.data.namaaz || []).forEach((raw) => {
+    const r = normalizeNamaazRecord(raw);
+    if (!r || r.excused) return;
+    NAMAAZ_LIST.forEach((p) => {
+      if (r[p.id] === 'missed') missedLogged[p.id] += 1;
+    });
+  });
+
+  NAMAAZ_LIST.forEach((p) => {
+    const count = Math.max(0, Number(backlog[p.id] || 0) + missedLogged[p.id] - Number(madeUp[p.id] || 0));
+    pending[p.id] = count;
+    totalPending += count;
+  });
+
+  return { backlog, missedLogged, madeUp, pending, totalPending };
+}
+
+/* Google OAuth + Sheets API Sync Operations (Option B) */
+export async function connectGoogleSheet(clientIdOverride) {
+  const nativeAuth = isNativeAndroidAuth();
+  const clientId = nativeAuth ? '' : String(clientIdOverride ?? getEffectiveGoogleClientId()).trim();
+  if (!nativeAuth && !clientId) {
+    throw new Error('Enter your Google OAuth Client ID first (or set GOOGLE_OAUTH_CLIENT_ID in js/config.js).');
+  }
+
+  state.syncStatus = 'syncing';
+  state.lastSyncError = '';
+  notify();
+
+  try {
+    const token = await requestAccessToken(clientId, {
+      prompt: state.settings.googleSheetId ? '' : 'select_account'
+    });
+    const [email, sheet] = await Promise.all([
+      fetchUserEmail(token),
+      findOrCreateFlowSheet(token, state.settings.googleSheetId)
+    ]);
+
+    updateSettings({
+      googleClientId: String(clientIdOverride ?? state.settings.googleClientId ?? '').trim(),
+      googleEmail: email || state.settings.googleEmail || '',
+      googleSheetId: sheet.spreadsheetId,
+      googleSheetUrl: sheet.spreadsheetUrl
+    });
+
+    await syncWithGoogleOAuth({ interactive: false });
+    return {
+      email: state.settings.googleEmail,
+      sheetId: sheet.spreadsheetId,
+      sheetUrl: sheet.spreadsheetUrl,
+      title: sheet.title,
+      created: sheet.created
+    };
+  } catch (err) {
+    state.syncStatus = 'error';
+    state.lastSyncError = err.message || 'Failed to connect Google Sheet';
+    notify();
+    throw err;
+  }
+}
+
+export function disconnectGoogleSheet() {
+  clearTimeout(oauthAutoSyncTimer);
+  revokeAccessToken();
+  updateSettings({
+    googleEmail: '',
+    googleSheetId: '',
+    googleSheetUrl: ''
+  });
+  state.pendingOps = [];
+  persistPendingOps();
+  state.syncStatus = state.settings.sheetsUrl ? 'synced' : 'local';
+  state.lastSyncError = '';
+  notify();
+}
+
+export async function syncWithGoogleOAuth({ interactive = true } = {}) {
+  if (oauthSyncInFlight) return oauthSyncInFlight;
+
+  const nativeAuth = isNativeAndroidAuth();
+  const clientId = nativeAuth ? '' : getEffectiveGoogleClientId();
+  if (!nativeAuth && !clientId) {
+    throw new Error('Add your Google OAuth Client ID in Settings first.');
+  }
+
+  const run = async () => {
+    const token = await ensureAccessToken(clientId, { interactive });
+    if (!token) {
+      state.syncStatus = state.pendingOps.length ? 'pending' : 'ready';
+      notify();
+      return null;
+    }
+
+    state.syncStatus = 'syncing';
+    state.lastSyncError = '';
+    notify();
+
+    const sheet = await findOrCreateFlowSheet(token, state.settings.googleSheetId);
+    if (
+      sheet.spreadsheetId !== state.settings.googleSheetId ||
+      sheet.spreadsheetUrl !== state.settings.googleSheetUrl
+    ) {
+      updateSettings({
+        googleSheetId: sheet.spreadsheetId,
+        googleSheetUrl: sheet.spreadsheetUrl
+      });
+    }
+
+    const remoteData = await readAllFromGoogleSheet(token, sheet.spreadsheetId);
+    const mergedData = mergeDataWithRemote(state.data, remoteData, state.pendingOps);
+    await writeAllToGoogleSheet(token, sheet.spreadsheetId, mergedData);
+
+    state.data = mergedData;
+    persistData();
+    state.pendingOps = [];
+    persistPendingOps();
+    state.syncStatus = 'synced';
+    state.lastSyncedAt = new Date().toISOString();
+    notify();
+
+    return { ok: true, serverTime: state.lastSyncedAt, sheetUrl: sheet.spreadsheetUrl };
+  };
+
+  oauthSyncInFlight = run()
+    .catch((err) => {
+      state.syncStatus = 'error';
+      state.lastSyncError = err.message || 'Failed to sync with Google Sheet';
+      notify();
+      throw err;
+    })
+    .finally(() => {
+      oauthSyncInFlight = null;
+    });
+
+  return oauthSyncInFlight;
+}
+
 /* Full Google Sheets Sync Operations */
-export async function syncWithGoogleSheet() {
+export async function syncWithGoogleSheet({ provider } = {}) {
+  const target = provider || getActiveSyncProvider();
+  if (target === 'oauth') {
+    return syncWithGoogleOAuth({ interactive: true });
+  }
+
   const { sheetsUrl, syncToken } = state.settings;
   if (!sheetsUrl) {
-    throw new Error('Add your Google Apps Script URL in Settings first.');
+    throw new Error('Connect Google Sheet in Settings (or add an Apps Script URL) first.');
   }
 
   await flushPendingOps();
@@ -402,7 +797,8 @@ export async function syncWithGoogleSheet() {
       state.data = {
         tasks: Array.isArray(res.data.tasks) ? res.data.tasks : [],
         notes: Array.isArray(res.data.notes) ? res.data.notes : [],
-        habits: Array.isArray(res.data.habits) ? res.data.habits : []
+        habits: Array.isArray(res.data.habits) ? res.data.habits : [],
+        namaaz: Array.isArray(res.data.namaaz) ? res.data.namaaz : state.data.namaaz
       };
       persistData();
     }
@@ -418,10 +814,39 @@ export async function syncWithGoogleSheet() {
   }
 }
 
-export async function pushLocalDataToSheet() {
+export async function pushLocalDataToSheet({ provider } = {}) {
+  const target = provider || getActiveSyncProvider();
+  if (target === 'oauth') {
+    const clientId = getEffectiveGoogleClientId();
+    const token = await ensureAccessToken(clientId, { interactive: true });
+    state.syncStatus = 'syncing';
+    state.lastSyncError = '';
+    notify();
+
+    try {
+      const sheet = await findOrCreateFlowSheet(token, state.settings.googleSheetId);
+      await writeAllToGoogleSheet(token, sheet.spreadsheetId, state.data);
+      updateSettings({
+        googleSheetId: sheet.spreadsheetId,
+        googleSheetUrl: sheet.spreadsheetUrl
+      });
+      state.pendingOps = [];
+      persistPendingOps();
+      state.syncStatus = 'synced';
+      state.lastSyncedAt = new Date().toISOString();
+      notify();
+      return { ok: true, serverTime: state.lastSyncedAt, sheetUrl: sheet.spreadsheetUrl };
+    } catch (err) {
+      state.syncStatus = 'error';
+      state.lastSyncError = err.message || 'Failed to push data to Google Sheet';
+      notify();
+      throw err;
+    }
+  }
+
   const { sheetsUrl, syncToken } = state.settings;
   if (!sheetsUrl) {
-    throw new Error('Add your Google Apps Script URL in Settings first.');
+    throw new Error('Connect Google Sheet in Settings (or add an Apps Script URL) first.');
   }
 
   state.syncStatus = 'syncing';
@@ -460,7 +885,8 @@ export async function syncNotion() {
       state.data = {
         tasks: Array.isArray(res.data.tasks) ? res.data.tasks : state.data.tasks,
         notes: Array.isArray(res.data.notes) ? res.data.notes : state.data.notes,
-        habits: Array.isArray(res.data.habits) ? res.data.habits : state.data.habits
+        habits: Array.isArray(res.data.habits) ? res.data.habits : state.data.habits,
+        namaaz: Array.isArray(res.data.namaaz) ? res.data.namaaz : state.data.namaaz
       };
       persistData();
     }
